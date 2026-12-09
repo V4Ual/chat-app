@@ -160,10 +160,13 @@ async function findMatchInRedis(currentUser) {
     targetQueueOrder = targetGender === 'any' ? ['female', 'male', 'other'] : [targetGender, 'other'];
   }
 
-  // 3. Scan queues based on priority
+  // 3. Fetch user's daily history once (avoids N+1 Redis calls in the loop)
+  const todayHistory = new Set(await redis.smembers(`history:${userId}:${today}`));
+
+  // 4. Scan queues based on priority (capped at 50 candidates per queue for fast matching)
   for (const qGender of targetQueueOrder) {
     const queueKey = `queue:${qGender}`;
-    const rawCandidates = await redis.lrange(queueKey, 0, -1);
+    const rawCandidates = await redis.lrange(queueKey, 0, 49);
 
     for (const rawItem of rawCandidates) {
       let candidate;
@@ -187,17 +190,20 @@ async function findMatchInRedis(currentUser) {
       }
 
       // Rule: SAME-DAY PAIR DEDUPLICATION (Cannot match same user twice on the same day)
-      const alreadyConnectedToday = await redis.sismember(`history:${userId}:${today}`, candidate.userId);
-      if (alreadyConnectedToday) {
+      if (todayHistory.has(candidate.userId)) {
         continue; // Skip: already connected today (allowed again tomorrow!)
       }
 
       // Rule: Candidate cross-gender daily check
       const isCrossGender = (gender === 'male' && qGender === 'female') || (gender === 'female' && qGender === 'male');
       if (isCrossGender) {
-        const candDaily = await redis.get(`limit:mf:${candidate.userId}:${today}`);
-        if (candDaily && parseInt(candDaily, 10) >= 1) {
+        if (candidate.hasUsedDailyQuota === true) {
           continue; // Candidate has already used today's quota
+        } else if (candidate.hasUsedDailyQuota === undefined) {
+          const candDaily = await redis.get(`limit:mf:${candidate.userId}:${today}`);
+          if (candDaily && parseInt(candDaily, 10) >= 1) {
+            continue; // Candidate has already used today's quota
+          }
         }
       }
 
@@ -239,10 +245,16 @@ async function findMatchInRedis(currentUser) {
     }
   }
 
-  // No match found in any priority queue -> Add user to their gender queue
-  await redis.rpush(`queue:${gender}`, JSON.stringify(currentUser));
+  // No match found in any priority queue -> Prevent duplicate queue entries & add user to their gender queue
+  await removeFromAllRedisQueues(socketId);
+  await redis.rpush(`queue:${gender}`, JSON.stringify({ ...currentUser, hasUsedDailyQuota }));
   return { matched: false };
 }
+
+// --- HEALTH CHECK (For free-tier keep-alive pings) ---
+app.get('/health', (req, res) => {
+  res.status(200).json({ ok: true, uptime: Math.floor(process.uptime()) });
+});
 
 // --- REST API DIAGNOSTICS & METRICS ---
 app.get('/api/online-count', async (req, res) => {
