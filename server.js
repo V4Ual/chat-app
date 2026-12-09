@@ -433,6 +433,13 @@ io.on('connection', async (socket) => {
     console.log(`[Call] Call ended in ${matchId}`);
   });
 
+  socket.on('call:reaction', (data) => {
+    const targetMatchId = (data && data.matchId) || socketToMatchMap.get(socket.id);
+    const emoji = (data && typeof data === 'object' ? data.emoji : data)?.toString();
+    if (!targetMatchId || !emoji) return;
+    socket.to(targetMatchId).emit('call:reaction', { matchId: targetMatchId, emoji });
+  });
+
   // 4. WebRTC Signaling Relays (SDP Offer, Answer, ICE candidates)
   socket.on('webrtc:offer', ({ matchId, sdp }) => {
     socket.to(matchId).emit('webrtc:offer', { sdp });
