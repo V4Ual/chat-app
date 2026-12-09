@@ -5,6 +5,9 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const path = require('path');
 const Redis = require('ioredis');
+const { createAdapter } = require('@socket.io/redis-adapter');
+const { findMatchAtomic, removeUserFromQueue } = require('./src/services/matchmaking');
+const distributedState = require('./src/services/distributedState');
 
 const app = express();
 app.use(cors());
@@ -31,6 +34,13 @@ const redis = new Redis(rawRedisUrl, {
   enableReadyCheck: false,
   tls: rawRedisUrl.startsWith('rediss://') ? { rejectUnauthorized: false } : undefined
 });
+
+// Attach @socket.io/redis-adapter for cross-instance real-time communication
+const pubClient = redis.duplicate();
+const subClient = redis.duplicate();
+pubClient.on('error', (err) => console.error('❌ Redis Pub Error:', err.message));
+subClient.on('error', (err) => console.error('❌ Redis Sub Error:', err.message));
+io.adapter(createAdapter(pubClient, subClient));
 
 redis.on('connect', () => {
   console.log('✅ Connected to Redis successfully!');
@@ -99,156 +109,23 @@ const pendingDisconnects = new Map();
 const DISCONNECT_GRACE_PERIOD_MS = 3500;
 
 // --- REDIS QUEUE HELPERS ---
-async function removeFromAllRedisQueues(socketId) {
-  try {
-    const genders = ['male', 'female', 'other'];
-    for (const g of genders) {
-      const queueKey = `queue:${g}`;
-      const items = await redis.lrange(queueKey, 0, -1);
-      for (const item of items) {
-        try {
-          const parsed = JSON.parse(item);
-          if (parsed.socketId === socketId) {
-            await redis.lrem(queueKey, 0, item);
-          }
-        } catch (e) { }
-      }
-    }
-  } catch (err) {
-    console.error('[Redis] Error removing from queues:', err.message);
+async function removeFromAllRedisQueues(socketId, userId) {
+  if (userId) {
+    await removeUserFromQueue(redis, userId);
+    return;
+  }
+  // Fallback lookup if only socketId is provided
+  const sock = io.sockets.sockets.get(socketId);
+  if (sock && sock.userId) {
+    await removeUserFromQueue(redis, sock.userId);
   }
 }
 
-// --- REDIS MATCHMAKING ENGINE ---
+// --- REDIS MATCHMAKING ENGINE (Atomic Lua + Sorted Sets) ---
 async function findMatchInRedis(currentUser) {
-  const { userId, socketId, gender, targetGender } = currentUser;
   const today = getTodayUTC();
   const ttl = getSecondsUntilMidnightUTC();
-
-  const isMale = gender === 'male';
-  const isFemale = gender === 'female';
-
-  // 1. Check daily M <-> F limit for current user
-  let hasUsedDailyQuota = false;
-  if (isMale || isFemale) {
-    const dailyCount = await redis.get(`limit:mf:${userId}:${today}`);
-    hasUsedDailyQuota = dailyCount && parseInt(dailyCount, 10) >= 1;
-  }
-
-  // If user specifically requested cross-gender, but already used today's 1 quota
-  if ((isMale && targetGender === 'female' && hasUsedDailyQuota) ||
-    (isFemale && targetGender === 'male' && hasUsedDailyQuota)) {
-    return { quotaExceeded: true, resetsInSeconds: ttl };
-  }
-
-  // 2. Determine target queues by Priority & Fallback
-  let targetQueueOrder = [];
-  if (isMale) {
-    if (!hasUsedDailyQuota && (targetGender === 'female' || targetGender === 'any')) {
-      targetQueueOrder = ['female', 'other', 'male']; // Priority 1: Female -> 2: Other -> 3: Male
-    } else {
-      targetQueueOrder = ['other', 'male']; // Female blocked today
-    }
-  } else if (isFemale) {
-    if (!hasUsedDailyQuota && (targetGender === 'male' || targetGender === 'any')) {
-      targetQueueOrder = ['male', 'other', 'female']; // Priority 1: Male -> 2: Other -> 3: Female
-    } else {
-      targetQueueOrder = ['other', 'female']; // Male blocked today
-    }
-  } else {
-    // 'other' can match with anyone without quota
-    targetQueueOrder = targetGender === 'any' ? ['female', 'male', 'other'] : [targetGender, 'other'];
-  }
-
-  // 3. Fetch user's daily history once (avoids N+1 Redis calls in the loop)
-  const todayHistory = new Set(await redis.smembers(`history:${userId}:${today}`));
-
-  // 4. Scan queues based on priority (capped at 50 candidates per queue for fast matching)
-  for (const qGender of targetQueueOrder) {
-    const queueKey = `queue:${qGender}`;
-    const rawCandidates = await redis.lrange(queueKey, 0, 49);
-
-    for (const rawItem of rawCandidates) {
-      let candidate;
-      try {
-        candidate = JSON.parse(rawItem);
-      } catch (e) {
-        await redis.lrem(queueKey, 0, rawItem);
-        continue;
-      }
-
-      // Check active socket liveness (prevent ghost users)
-      const candSocket = io.sockets.sockets.get(candidate.socketId);
-      if (!candSocket || !candSocket.connected) {
-        await redis.lrem(queueKey, 0, rawItem);
-        continue;
-      }
-
-      // Rule: Do not match with self
-      if (candidate.userId === userId || candidate.socketId === socketId) {
-        continue;
-      }
-
-      // Rule: SAME-DAY PAIR DEDUPLICATION (Cannot match same user twice on the same day)
-      if (todayHistory.has(candidate.userId)) {
-        continue; // Skip: already connected today (allowed again tomorrow!)
-      }
-
-      // Rule: Candidate cross-gender daily check
-      const isCrossGender = (gender === 'male' && qGender === 'female') || (gender === 'female' && qGender === 'male');
-      if (isCrossGender) {
-        if (candidate.hasUsedDailyQuota === true) {
-          continue; // Candidate has already used today's quota
-        } else if (candidate.hasUsedDailyQuota === undefined) {
-          const candDaily = await redis.get(`limit:mf:${candidate.userId}:${today}`);
-          if (candDaily && parseInt(candDaily, 10) >= 1) {
-            continue; // Candidate has already used today's quota
-          }
-        }
-      }
-
-      // Check candidate's target preference compatibility
-      const candWantsUser = candidate.targetGender === 'any' || candidate.targetGender === gender;
-      if (!candWantsUser) {
-        continue;
-      }
-
-      // --- MATCH FOUND! ---
-      // Atomically remove candidate from queue
-      const removed = await redis.lrem(queueKey, 1, rawItem);
-      if (removed <= 0) {
-        continue; // Candidate was already claimed by another concurrent request
-      }
-
-      // Record daily history (Both users cannot rematch today; key expires at midnight)
-      const multi = redis.multi();
-      multi.sadd(`history:${userId}:${today}`, candidate.userId);
-      multi.expire(`history:${userId}:${today}`, ttl);
-      multi.sadd(`history:${candidate.userId}:${today}`, userId);
-      multi.expire(`history:${candidate.userId}:${today}`, ttl);
-
-      // Increment daily cross-gender counter if M <-> F
-      if (isCrossGender) {
-        multi.incr(`limit:mf:${userId}:${today}`);
-        multi.expire(`limit:mf:${userId}:${today}`, ttl);
-        multi.incr(`limit:mf:${candidate.userId}:${today}`);
-        multi.expire(`limit:mf:${candidate.userId}:${today}`, ttl);
-      }
-
-      await multi.exec();
-
-      return {
-        matched: true,
-        candidate,
-        isCrossGender
-      };
-    }
-  }
-
-  // No match found in any priority queue -> Prevent duplicate queue entries & add user to their gender queue
-  await removeFromAllRedisQueues(socketId);
-  await redis.rpush(`queue:${gender}`, JSON.stringify({ ...currentUser, hasUsedDailyQuota }));
-  return { matched: false };
+  return findMatchAtomic(redis, currentUser, today, ttl);
 }
 
 // --- HEALTH CHECK (For free-tier keep-alive pings) ---
