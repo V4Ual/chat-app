@@ -286,7 +286,28 @@ io.on('connection', async (socket) => {
     };
 
     try {
-      const result = await findMatchInRedis(currentUser);
+      let result = await findMatchInRedis(currentUser);
+      let retries = 0;
+
+      // Ghost-user guard: if matched peer's socket is disconnected, clean up & retry
+      while (result.matched && result.candidate && retries < 3) {
+        const checkPeer = io.sockets.sockets.get(result.candidate.socketId);
+        if (checkPeer && checkPeer.connected) {
+          break;
+        }
+        console.log(`[Matchmaking] Ghost user detected (${result.candidate.userId}), retrying...`);
+        await removeUserFromQueue(redis, result.candidate.userId);
+        result = await findMatchInRedis(currentUser);
+        retries++;
+      }
+
+      if (result.matched && result.candidate) {
+        const finalPeer = io.sockets.sockets.get(result.candidate.socketId);
+        if (!finalPeer || !finalPeer.connected) {
+          socket.emit('match:waiting', { message: 'Searching for an available partner...' });
+          return;
+        }
+      }
 
       // Daily limit exceeded condition
       if (result.quotaExceeded) {
